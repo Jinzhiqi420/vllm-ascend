@@ -1609,9 +1609,11 @@ def should_skip_allreduce_across_dp_group(
     MC2 capacity selection and decoder replay do not carry it.
 
     Apart from this vote, skipping is applicable for dense models and for MoE models only on ranks
-    that act as KV consumers. We skip the DP all-reduce when either:
-    - Both the prefill and decode communication methods are MC2 (or FUSED_MC2), or
-    - Decode requires MC2 and ascend_config.scheduler_config.recompute_scheduler_enable is True.
+    that act as KV consumers. We skip the DP all-reduce only when both the prefill and decode
+    communication methods are MC2 (or FUSED_MC2). Enabling the recompute scheduler
+    (``scheduler_config.recompute_scheduler_enable``) does not relax this: a decode node can still
+    run a local prefill chunk of up to ``max_num_batched_tokens`` tokens, which may exceed the MC2
+    capacity.
 
     Skipping means each rank may have a different number of tokens, so MC2 needs
     a non-zero global_bs and must NOT receive mc2_mask.
@@ -1687,7 +1689,12 @@ def should_skip_allreduce_across_dp_group(
     prefill_must_use_mc2 = needs_mc2(scheduler_config.max_num_batched_tokens)
     uniform_cudagraph_mode = not vllm_config.compilation_config.cudagraph_mode.separate_routine()
     chunked_prefill_can_skip = prefill_must_use_mc2 and uniform_cudagraph_mode
-    return decode_can_skip and (chunked_prefill_can_skip or ascend_config.scheduler_config.recompute_scheduler_enable)
+    # recompute_scheduler_enable must not relax this. A decode node still runs
+    # local prefill chunks bounded by max_num_batched_tokens (requests without
+    # KV transfer parameters, or failed transfers). Such a chunk can exceed the
+    # MC2 capacity, so with the DP sync skipped the rank that owns it selects a
+    # different MoE collective than its idle peers and the step deadlocks.
+    return decode_can_skip and chunked_prefill_can_skip
 
 
 def has_layer_idx(model_instance: torch.nn.Module) -> bool:
