@@ -829,19 +829,29 @@ def test_moe_draft_keeps_dp_sync_for_non_mc2_route(monkeypatch, layer_routes):
 
 
 @pytest.mark.parametrize(
-    "recompute, producer, decode_route, expected",
+    "recompute, producer, decode_route, prefill_route, separate_routine, expected",
     [
-        (False, False, MoECommType.FUSED_MC2, False),
-        (True, False, MoECommType.FUSED_MC2, True),
-        (True, True, MoECommType.FUSED_MC2, False),
-        (True, False, MoECommType.ALLTOALL, False),
+        # Decode is MC2 but a full-size prefill chunk is not: never skip, because a
+        # local prefill chunk on the decode node would select another collective.
+        # The recompute scheduler alone must not authorize the skip.
+        (False, False, MoECommType.FUSED_MC2, MoECommType.ALLTOALL, True, False),
+        (True, False, MoECommType.FUSED_MC2, MoECommType.ALLTOALL, True, False),
+        (True, False, MoECommType.ALLTOALL, MoECommType.ALLTOALL, True, False),
+        (True, True, MoECommType.FUSED_MC2, MoECommType.ALLTOALL, True, False),
+        # Prefill chunks fit MC2 as well: safe to skip, with or without recompute.
+        (False, False, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, True),
+        (True, False, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False, True),
+        # Prefill fits MC2 but prefill and decode use different cudagraph modes.
+        (True, False, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, True, False),
     ],
 )
-def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, producer, decode_route, expected):
+def test_recompute_does_not_relax_dp_sync_for_prefill(
+    monkeypatch, recompute, producer, decode_route, prefill_route, separate_routine, expected
+):
     config = SimpleNamespace(
         kv_transfer_config=SimpleNamespace(is_kv_consumer=not producer),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=1024),
-        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: True)),
+        compilation_config=SimpleNamespace(cudagraph_mode=SimpleNamespace(separate_routine=lambda: separate_routine)),
     )
     ascend = SimpleNamespace(
         get_mc2_comm_alg=lambda: "fullmesh",
@@ -854,7 +864,7 @@ def test_recompute_skips_dp_sync_on_decode_mc2_only(monkeypatch, recompute, prod
     monkeypatch.setattr(
         ascend_forward_context,
         "select_moe_comm_method",
-        lambda n, _: decode_route if n == 128 else MoECommType.ALLTOALL,
+        lambda n, _: decode_route if n == 128 else prefill_route,
     )
     assert utils.should_skip_allreduce_across_dp_group(config) is expected
 
